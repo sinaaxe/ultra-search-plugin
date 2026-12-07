@@ -1,6 +1,11 @@
 import { App, TFile, requestUrl, Notice } from 'obsidian';
-import type UltraSearchPlugin from './main'; // We'll need access to the plugin for index/exclusion
+import type UltraSearchPlugin from './main';
 import type { ChatReference } from './types';
+import {
+	extractGeminiResponseText,
+	parseGeminiJsonResponse,
+	type GeminiGenerateContentResponse
+} from './utils';
 
 export async function gatherContext(
 	app: App,
@@ -9,66 +14,71 @@ export async function gatherContext(
 	includeReferences: boolean
 ): Promise<string> {
 	const activeFile = app.workspace.getActiveFile();
-
-	let filesToProcess: TFile[] = [];
-	const allFiles = app.vault.getMarkdownFiles();
+	const fileSet = new Set<TFile>();
 
 	if (mode === 'file') {
-		if (activeFile) {
-			filesToProcess.push(activeFile);
-		} else {
-			new Notice('No active file for context. Falling back to vault.');
-			filesToProcess = allFiles;
+		if (!activeFile) {
+			throw new Error('No active file is open. Open a note or switch context mode to Entire Vault.');
 		}
+		fileSet.add(activeFile);
 	} else if (mode === 'folder') {
-		if (activeFile && activeFile.parent) {
-			filesToProcess = allFiles.filter(f => f.parent?.path === activeFile.parent?.path);
-		} else {
-			new Notice('No active folder for context. Falling back to vault.');
-			filesToProcess = allFiles;
+		if (!activeFile || !activeFile.parent) {
+			throw new Error('No active folder available. Open a note or switch context mode to Entire Vault.');
+		}
+		const folderPath = activeFile.parent.path;
+		for (const file of app.vault.getMarkdownFiles()) {
+			if (file.parent?.path === folderPath) {
+				fileSet.add(file);
+			}
 		}
 	} else {
-		filesToProcess = allFiles;
+		for (const file of app.vault.getMarkdownFiles()) {
+			fileSet.add(file);
+		}
 	}
 
 	if (includeReferences) {
-		const linkedFiles = new Set<TFile>();
-		for (const file of filesToProcess) {
+		const initialFiles = Array.from(fileSet);
+		for (const file of initialFiles) {
 			const cache = app.metadataCache.getFileCache(file);
-			if (cache && cache.links) {
+			if (cache?.links) {
 				for (const link of cache.links) {
 					const targetFile = app.metadataCache.getFirstLinkpathDest(link.link, file.path);
 					if (targetFile instanceof TFile) {
-						linkedFiles.add(targetFile);
+						fileSet.add(targetFile);
 					}
 				}
 			}
 		}
+	}
 
-		for (const linked of linkedFiles) {
-			if (!filesToProcess.includes(linked)) {
-				filesToProcess.push(linked);
+	const filesToRead = Array.from(fileSet).filter(
+		file => !plugin.isFolderExcluded(file.path)
+	);
+
+	const chunks: string[] = [];
+	const batchSize = 50;
+
+	for (let i = 0; i < filesToRead.length; i += batchSize) {
+		const batch = filesToRead.slice(i, i + batchSize);
+		const batchResults = await Promise.all(batch.map(async (file) => {
+			try {
+				const content = await app.vault.cachedRead(file);
+				const lines = content.split(/\r?\n/);
+				const formattedLines = lines.map((line, idx) => `${idx + 1}: ${line}`).join('\n');
+				return `\n--- File: ${file.path} ---\n${formattedLines}\n`;
+			} catch (e) {
+				console.error(`Failed to read file for context: ${file.path}`, e);
+				return '';
 			}
+		}));
+
+		for (const chunk of batchResults) {
+			if (chunk) chunks.push(chunk);
 		}
 	}
 
-	let contextStr = '';
-	for (const file of filesToProcess) {
-		if (!file) continue;
-		if (plugin.isFolderExcluded(file.path, plugin.settings.excludeFolders)) continue;
-
-		try {
-			const content = await app.vault.cachedRead(file);
-			contextStr += `\n--- File: ${file.path} ---\n`;
-			const lines = content.split(/\r?\n/);
-			for (let i = 0; i < lines.length; i++) {
-				contextStr += `${i + 1}: ${lines[i]}\n`;
-			}
-		} catch (e) {
-			console.error(`Failed to read file for context: ${file.path}`, e);
-		}
-	}
-	return contextStr;
+	return chunks.join('');
 }
 
 const RESPONSE_SCHEMA = {
@@ -100,8 +110,6 @@ const RESPONSE_SCHEMA = {
 	required: ['answer', 'references']
 };
 
-
-
 export async function callGeminiChatAPI(
 	contents: { role: 'user' | 'model'; parts: { text: string }[] }[],
 	systemInstruction: string,
@@ -109,7 +117,7 @@ export async function callGeminiChatAPI(
 	model: string,
 	enableGoogleSearch?: boolean
 ): Promise<string> {
-	const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+	const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
 	const body: {
 		contents: typeof contents;
@@ -131,7 +139,7 @@ export async function callGeminiChatAPI(
 			}]
 		},
 		generationConfig: {
-			responseMimeType: "application/json",
+			responseMimeType: 'application/json',
 			responseSchema: RESPONSE_SCHEMA
 		}
 	};
@@ -148,7 +156,8 @@ export async function callGeminiChatAPI(
 		url,
 		method: 'POST',
 		headers: {
-			'Content-Type': 'application/json'
+			'Content-Type': 'application/json',
+			'x-goog-api-key': apiKey
 		},
 		body: JSON.stringify(body),
 		throw: false
@@ -167,12 +176,8 @@ export async function callGeminiChatAPI(
 		throw new Error(`API Error (${response.status}): ${errorMsg}`);
 	}
 
-	const data = response.json as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
-	if (data?.candidates?.[0]?.content?.parts?.[0]?.text) {
-		return data.candidates[0].content.parts[0].text;
-	}
-
-	return 'No response from Gemini.';
+	const data = response.json as GeminiGenerateContentResponse;
+	return extractGeminiResponseText(data);
 }
 
 export async function performGeminiChat(
@@ -208,53 +213,37 @@ Question: ${query}`;
 	];
 
 	const response = await callGeminiChatAPI(contents, systemInstruction, apiKey, model, enableGoogleSearch);
-	let responseObj: { answer?: string, references?: { path?: string, line?: number }[] } | null = null;
-	try {
-		const cleanResponse = response.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-		responseObj = JSON.parse(cleanResponse) as { answer?: string, references?: { path?: string, line?: number }[] };
-	} catch {
+	const responseObj = parseGeminiJsonResponse(response);
+	if (!responseObj) {
 		return { answer: response, references: [] };
 	}
 
-	const answer = responseObj.answer || '';
+	const answer = responseObj.answer;
 	const references: ChatReference[] = [];
 	const seenRefs = new Set<string>();
 
-	if (responseObj.references && Array.isArray(responseObj.references)) {
-		for (const ref of responseObj.references) {
-			if (!ref.path) continue;
+	for (const ref of responseObj.references) {
+		if (!ref.path) continue;
 
-			const refKey = `${ref.path}::${ref.line !== undefined ? ref.line : ''}`;
-			if (seenRefs.has(refKey)) continue;
-			seenRefs.add(refKey);
+		const validLine =
+			typeof ref.line === 'number' && Number.isInteger(ref.line) && ref.line >= 1
+				? ref.line
+				: undefined;
 
-			const abstractFile = app.vault.getAbstractFileByPath(ref.path);
-			if (abstractFile instanceof TFile) {
-				let textVal = abstractFile.name;
+		const refKey = `${ref.path}::${validLine !== undefined ? validLine : ''}`;
+		if (seenRefs.has(refKey)) continue;
+		seenRefs.add(refKey);
 
-				if (ref.line !== undefined) {
-					try {
-						const content = await app.vault.cachedRead(abstractFile);
-						const lines = content.split(/\r?\n/);
-						if (ref.line > 0 && ref.line <= lines.length) {
-							textVal = lines[ref.line - 1]!.trim();
-							if (!textVal) textVal = `[Empty line ${ref.line}]`;
-						}
-					} catch {
-						// ignore
-					}
-				}
-
-				references.push({
-					type: ref.line !== undefined ? 'line' : 'file',
-					path: ref.path,
-					title: abstractFile.name,
-					lineNumber: ref.line
-				});
-			}
+		const abstractFile = app.vault.getAbstractFileByPath(ref.path);
+		if (abstractFile instanceof TFile) {
+			references.push({
+				type: validLine !== undefined ? 'line' : 'file',
+				path: ref.path,
+				title: abstractFile.name,
+				lineNumber: validLine
+			});
 		}
 	}
 
 	return { answer, references };
 }
-

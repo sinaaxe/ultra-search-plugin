@@ -1,12 +1,13 @@
 {
 	"name": "obsidian-ultra-search",
-	"version": "1.7.0",
+	"version": "1.8.0",
 	"description": "Lightning-fast line-by-line fuzzy search and integrated AI chat for your vault.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
-		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
+		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+		"test": "esbuild tests/unit.test.ts --bundle --platform=node --format=esm --outfile=build/unit.test.mjs && node --test build/unit.test.mjs && node -e \"import('node:fs').then(fs => fs.rmSync('build/unit.test.mjs', { force: true }))\""
 	},
 	"keywords": [
 		"obsidian",

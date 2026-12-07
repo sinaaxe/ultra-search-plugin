@@ -269,6 +269,16 @@
 .chat-message-content {
 	flex-grow: 1;
 	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.chat-message-content pre {
+	overflow-x: auto;
+	max-width: 100%;
+}
+
+.chat-message-content code {
+	word-break: break-word;
 }
 
 .chat-message-content p {

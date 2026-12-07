@@ -3,14 +3,14 @@
 		"inlineSourceMap": true,
 		"inlineSources": true,
 		"module": "ESNext",
-		"target": "ES2021",
+		"target": "ES2022",
 		"strict": true,
 		"noImplicitReturns": true,
 		"noFallthroughCasesInSwitch": true,
 		"noUncheckedIndexedAccess": true,
 		"moduleResolution": "bundler",
 		"isolatedModules": true,
-		"lib": ["DOM", "ES2021"]
+		"lib": ["DOM", "ES2022"]
 	},
 	"include": ["src/**/*.ts"]
 }

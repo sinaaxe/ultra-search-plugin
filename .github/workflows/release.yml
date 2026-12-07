@@ -22,11 +22,14 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Run tests
+        run: npm test
 
       - name: Build plugin
         run: npm run build
@@ -38,7 +41,20 @@ jobs:
           echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
           echo "Extracted version: $VERSION"
 
+      - name: Check if release already exists
+        id: check_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${{ steps.get_version.outputs.VERSION }}" >/dev/null 2>&1; then
+            echo "EXISTS=true" >> $GITHUB_OUTPUT
+            echo "Release ${{ steps.get_version.outputs.VERSION }} already exists; skipping release creation."
+          else
+            echo "EXISTS=false" >> $GITHUB_OUTPUT
+          fi
+
       - name: Attest build provenance
+        if: steps.check_release.outputs.EXISTS == 'false'
         uses: actions/attest-build-provenance@v1
         with:
           subject-path: |
@@ -47,6 +63,7 @@ jobs:
             build/styles.css
 
       - name: Create GitHub Release
+        if: steps.check_release.outputs.EXISTS == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

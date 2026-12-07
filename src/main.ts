@@ -3,17 +3,24 @@ import {
 	App,
 	TFile,
 	TFolder,
+	TAbstractFile,
 	SuggestModal,
 	AbstractInputSuggest,
-	MarkdownView,
 	Keymap,
 	PluginSettingTab,
 	Setting
 } from 'obsidian';
 
 import { UltraSearchSettings, DEFAULT_SETTINGS } from './settings';
-import { SearchResult, fuzzyMatch, minPrefixLevenshteinDistance, getInOrderBonus, getMaxTypos } from './search';
+import {
+	SearchResult,
+	fuzzyMatch,
+	getInOrderBonus,
+	getPartialHighlightSegments
+} from './search';
 import { UltraSearchChatView, CHAT_VIEW_TYPE } from './chatView';
+import { openFileAtLine } from './navigation';
+import { parseExcludeFolders, isPathExcluded } from './utils';
 
 // Cached representation of a line
 interface IndexedLine {
@@ -22,29 +29,87 @@ interface IndexedLine {
 	lineNumber: number;
 }
 
+// Cached representation of an indexed markdown file
+interface IndexedFile {
+	file: TFile;
+	fileNameLower: string;
+	lines: IndexedLine[];
+}
+
+// Insert a candidate into a descending-sorted top-K array
+function insertTopResult(topResults: SearchResult[], candidate: SearchResult, maxResults: number): void {
+	let lo = 0;
+	let hi = topResults.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (topResults[mid]!.score >= candidate.score) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	topResults.splice(lo, 0, candidate);
+	if (topResults.length > maxResults) {
+		topResults.pop();
+	}
+}
+
 // Core Plugin Class
 export default class UltraSearchPlugin extends Plugin {
-	settings!: UltraSearchSettings;
-	index: Map<string, IndexedLine[]> = new Map();
+	settings: UltraSearchSettings = { ...DEFAULT_SETTINGS };
+	index: Map<string, IndexedFile> = new Map();
 	isIndexing = false;
 
+	private excludedFolders: string[] = [];
+	private indexBuildId = 0;
+	private statusBarTimeoutId: number | null = null;
+	private excludeRebuildTimeoutId: number | null = null;
+	private isUnloaded = false;
+
 	async onload() {
+		this.isUnloaded = false;
 		await this.loadSettings();
 
 		// Add status bar indicator
 		const statusBar = this.addStatusBarItem();
 		statusBar.setText('UltraSearch: Initializing...');
 
-		// Index files when workspace is ready
+		const isMdFile = (file: TAbstractFile): file is TFile =>
+			file instanceof TFile && file.extension === 'md';
+
+		// Index files and register vault event listeners once workspace layout is ready
+		// (avoids Obsidian firing 'create' for every existing file during startup)
 		this.app.workspace.onLayoutReady(() => {
+			if (this.isUnloaded) return;
+
+			this.registerEvent(this.app.vault.on('modify', (file) => {
+				if (isMdFile(file)) void this.updateFileIndex(file);
+			}));
+
+			this.registerEvent(this.app.vault.on('create', (file) => {
+				if (isMdFile(file)) void this.updateFileIndex(file);
+			}));
+
+			this.registerEvent(this.app.vault.on('delete', (file) => {
+				if (isMdFile(file)) this.removeFileFromIndex(file.path);
+			}));
+
+			this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+				if (isMdFile(file)) {
+					this.renameFileInIndex(file, oldPath);
+				}
+			}));
+
 			void (async () => {
 				statusBar.setText('UltraSearch: Indexing...');
 				this.isIndexing = true;
 				await this.buildIndex();
 				this.isIndexing = false;
+				if (this.isUnloaded) return;
 				statusBar.setText('UltraSearch: Ready');
 				// Remove the status bar item after a short delay
-				window.setTimeout(() => {
+				this.statusBarTimeoutId = window.setTimeout(() => {
+					this.statusBarTimeoutId = null;
 					statusBar.remove();
 				}, 5000);
 			})();
@@ -86,77 +151,89 @@ export default class UltraSearchPlugin extends Plugin {
 
 		// Settings tab registration
 		this.addSettingTab(new UltraSearchSettingTab(this.app, this));
+	}
 
-		// Register vault event handlers to update the index incrementally
-		const isMdFile = (file: import('obsidian').TAbstractFile): file is TFile => file instanceof TFile && file.extension === 'md';
+	onunload() {
+		this.isUnloaded = true;
+		this.indexBuildId++;
 
-		this.registerEvent(this.app.vault.on('modify', (file) => {
-			if (isMdFile(file)) void this.updateFileIndex(file);
-		}));
-
-		this.registerEvent(this.app.vault.on('create', (file) => {
-			if (isMdFile(file)) void this.updateFileIndex(file);
-		}));
-
-		this.registerEvent(this.app.vault.on('delete', (file) => {
-			if (isMdFile(file)) this.removeFileFromIndex(file.path);
-		}));
-
-		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
-			if (isMdFile(file)) {
-				this.removeFileFromIndex(oldPath);
-				void this.updateFileIndex(file);
-			}
-		}));
+		if (this.statusBarTimeoutId !== null) {
+			window.clearTimeout(this.statusBarTimeoutId);
+			this.statusBarTimeoutId = null;
+		}
+		if (this.excludeRebuildTimeoutId !== null) {
+			window.clearTimeout(this.excludeRebuildTimeoutId);
+			this.excludeRebuildTimeoutId = null;
+		}
+		this.index.clear();
 	}
 
 	async loadSettings() {
 		const loadedData = (await this.loadData()) as Partial<UltraSearchSettings> | null;
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, loadedData);
+		this.excludedFolders = parseExcludeFolders(this.settings.excludeFolders);
 	}
 
 	async saveSettings() {
+		this.excludedFolders = parseExcludeFolders(this.settings.excludeFolders);
 		await this.saveData(this.settings);
 	}
 
-	// Folder exclusion utility
-	isFolderExcluded(path: string, excludeFoldersStr: string): boolean {
-		if (!excludeFoldersStr) return false;
-		const excluded = excludeFoldersStr.split(',').map(f => f.trim().toLowerCase()).filter(f => f.length > 0);
-		const lowerPath = path.toLowerCase();
-		for (const folder of excluded) {
-			if (lowerPath === folder || lowerPath.startsWith(folder + '/')) {
-				return true;
-			}
+	scheduleRebuildIndex(delayMs = 400) {
+		if (this.excludeRebuildTimeoutId !== null) {
+			window.clearTimeout(this.excludeRebuildTimeoutId);
 		}
-		return false;
+		this.excludeRebuildTimeoutId = window.setTimeout(() => {
+			this.excludeRebuildTimeoutId = null;
+			void this.buildIndex();
+		}, delayMs);
 	}
 
-	// Reads and caches all markdown files in the vault
+	// Folder exclusion utility using cached parsed exclusion list when possible
+	isFolderExcluded(path: string, excludeFoldersStr?: string): boolean {
+		if (excludeFoldersStr === undefined || excludeFoldersStr === this.settings.excludeFolders) {
+			return isPathExcluded(path, this.excludedFolders);
+		}
+		return isPathExcluded(path, parseExcludeFolders(excludeFoldersStr));
+	}
+
+	// Reads and caches all markdown files in the vault (cancels any superseded concurrent build)
 	async buildIndex() {
+		const buildId = ++this.indexBuildId;
 		const files = this.app.vault.getMarkdownFiles();
 		this.index.clear();
 
 		const batchSize = 100;
 		for (let i = 0; i < files.length; i += batchSize) {
+			if (buildId !== this.indexBuildId || this.isUnloaded) {
+				return;
+			}
 			const batch = files.slice(i, i + batchSize);
 			await Promise.all(batch.map(async (file) => {
-				if (this.isFolderExcluded(file.path, this.settings.excludeFolders)) {
+				if (buildId !== this.indexBuildId || this.isUnloaded) {
 					return;
 				}
-				await this.updateFileIndex(file);
+				if (this.isFolderExcluded(file.path)) {
+					return;
+				}
+				await this.updateFileIndex(file, buildId);
 			}));
 		}
 	}
 
 	// Read and parse an individual file into our lines cache
-	async updateFileIndex(file: TFile) {
-		if (this.isFolderExcluded(file.path, this.settings.excludeFolders)) {
+	async updateFileIndex(file: TFile, expectedBuildId?: number) {
+		if (this.isUnloaded) return;
+		if (this.isFolderExcluded(file.path)) {
 			this.index.delete(file.path);
 			return;
 		}
 		try {
-			const content = await this.app.vault.read(file);
+			const content = await this.app.vault.cachedRead(file);
+			if (this.isUnloaded) return;
+			if (expectedBuildId !== undefined && expectedBuildId !== this.indexBuildId) {
+				return;
+			}
 			const lines: IndexedLine[] = [];
 			const rawLines = content.split(/\r?\n/);
 			for (let i = 0; i < rawLines.length; i++) {
@@ -169,9 +246,32 @@ export default class UltraSearchPlugin extends Plugin {
 					});
 				}
 			}
-			this.index.set(file.path, lines);
+			this.index.set(file.path, {
+				file,
+				fileNameLower: file.name.toLowerCase(),
+				lines
+			});
 		} catch (e) {
 			console.error(`[UltraSearch] Error reading file ${file.path}:`, e);
+		}
+	}
+
+	renameFileInIndex(file: TFile, oldPath: string) {
+		const existing = this.index.get(oldPath);
+		this.index.delete(oldPath);
+
+		if (this.isFolderExcluded(file.path)) {
+			return;
+		}
+
+		if (existing) {
+			this.index.set(file.path, {
+				file,
+				fileNameLower: file.name.toLowerCase(),
+				lines: existing.lines
+			});
+		} else {
+			void this.updateFileIndex(file);
 		}
 	}
 
@@ -218,7 +318,19 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 		this.setPlaceholder('Type to search...');
 		this.emptyStateText = 'No matching results found.';
 	}
+
 	onClose() {
+		super.onClose();
+		if (this.searchTimeoutId !== null) {
+			window.clearTimeout(this.searchTimeoutId);
+			this.searchTimeoutId = null;
+		}
+		if (this.activeResolve) {
+			this.activeResolve([]);
+			this.activeResolve = null;
+		}
+		this.lastQuery = '';
+		this.lastResults = [];
 	}
 
 	onOpen() {
@@ -237,12 +349,11 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 	}
 
 	getSuggestions(query: string): SearchResult[] | Promise<SearchResult[]> {
-
-		// Clean the query terms for highlighting
-		const terms = query.toLowerCase().split(/\s+/).filter(t => t.length > 0);
+		const trimmedQuery = query.trim();
+		const terms = trimmedQuery.toLowerCase().split(/\s+/).filter(t => t.length > 0);
 		this.terms = terms;
 
-		if (terms.length < this.plugin.settings.minQueryLength) {
+		if (trimmedQuery.length < this.plugin.settings.minQueryLength || terms.length === 0) {
 			if (this.searchTimeoutId !== null) {
 				window.clearTimeout(this.searchTimeoutId);
 				this.searchTimeoutId = null;
@@ -257,13 +368,14 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 		}
 
 		// Cache optimization: If query hasn't changed, return cached results immediately
-		if (query === this.lastQuery) {
+		if (trimmedQuery === this.lastQuery) {
 			return this.lastResults;
 		}
 
 		// Cancel existing timeout and resolve previous search promise with empty list
 		if (this.searchTimeoutId !== null) {
 			window.clearTimeout(this.searchTimeoutId);
+			this.searchTimeoutId = null;
 		}
 		if (this.activeResolve) {
 			this.activeResolve([]);
@@ -274,8 +386,8 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 		return new Promise((resolve) => {
 			this.activeResolve = resolve;
 			this.searchTimeoutId = window.setTimeout(() => {
-				const results = this.performSearch(query);
-				this.lastQuery = query;
+				const results = this.performSearch(terms);
+				this.lastQuery = trimmedQuery;
 				this.lastResults = results;
 				this.activeResolve = null;
 				this.searchTimeoutId = null;
@@ -284,21 +396,25 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 		});
 	}
 
-	private performSearch(query: string): SearchResult[] {
-		const terms = query.toLowerCase().split(/\s+/).filter(t => t.length > 0);
-		const results: SearchResult[] = [];
+	private performSearch(terms: string[]): SearchResult[] {
+		// Evaluate longer terms first to reject non-matching lines sooner,
+		// while preserving original order for getInOrderBonus.
+		const filterTerms = terms.length > 1
+			? [...terms].sort((a, b) => b.length - a.length)
+			: terms;
 
-		for (const [filePath, lines] of this.plugin.index.entries()) {
-			const file = this.app.vault.getAbstractFileByPath(filePath);
-			if (!file || !(file instanceof TFile)) continue;
+		const maxResults = Math.max(1, this.plugin.settings.maxResults);
+		const topResults: SearchResult[] = [];
+
+		for (const entry of this.plugin.index.values()) {
+			const { file, fileNameLower, lines } = entry;
 
 			// 1. Match File Name
 			let fileMatchesAll = true;
 			let fileTotalScore = 0;
-			const fileLower = file.name.toLowerCase();
 
-			for (const term of terms) {
-				const match = fuzzyMatch(fileLower, term);
+			for (const term of filterTerms) {
+				const match = fuzzyMatch(fileNameLower, term);
 				if (!match.matches) {
 					fileMatchesAll = false;
 					break;
@@ -307,7 +423,7 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 			}
 
 			if (fileMatchesAll) {
-				fileTotalScore += getInOrderBonus(fileLower, terms);
+				fileTotalScore += getInOrderBonus(fileNameLower, terms);
 
 				// Penalize long file names slightly to prioritize shorter ones
 				fileTotalScore -= file.name.length * 0.01;
@@ -315,12 +431,14 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 				// Give file name match a slight boost so it ranks higher than individual line matches
 				fileTotalScore += 10;
 
-				results.push({
-					type: 'file',
-					file,
-					text: file.name,
-					score: fileTotalScore
-				});
+				if (topResults.length < maxResults || fileTotalScore > topResults[maxResults - 1]!.score) {
+					insertTopResult(topResults, {
+						type: 'file',
+						file,
+						text: file.name,
+						score: fileTotalScore
+					}, maxResults);
+				}
 			}
 
 			// 2. Match Lines
@@ -328,8 +446,7 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 				let matchesAll = true;
 				let totalScore = 0;
 
-				for (const term of terms) {
-					// Compute matching score using typo-tolerant fuzzy match
+				for (const term of filterTerms) {
 					const match = fuzzyMatch(line.lowerText, term);
 					if (!match.matches) {
 						matchesAll = false;
@@ -344,21 +461,20 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 					// Penalize long lines slightly to prioritize shorter ones
 					totalScore -= line.text.length * 0.01;
 
-					results.push({
-						type: 'line',
-						file,
-						lineNumber: line.lineNumber,
-						text: line.text,
-						score: totalScore
-					});
+					if (topResults.length < maxResults || totalScore > topResults[maxResults - 1]!.score) {
+						insertTopResult(topResults, {
+							type: 'line',
+							file,
+							lineNumber: line.lineNumber,
+							text: line.text,
+							score: totalScore
+						}, maxResults);
+					}
 				}
 			}
 		}
 
-		// Sort by score descending
-		results.sort((a, b) => b.score - a.score);
-
-		return results.slice(0, this.plugin.settings.maxResults);
+		return topResults;
 	}
 
 	renderSuggestion(suggestion: SearchResult, el: HTMLElement) {
@@ -366,7 +482,7 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 		const contentEl = el.createDiv({ cls: 'suggestion-content' });
 		const titleEl = contentEl.createDiv({ cls: 'suggestion-title' });
 
-		// Custom highlighter rendering
+		// Custom partial highlighter rendering
 		this.renderHighlightedText(titleEl, suggestion.text, this.terms);
 
 		const noteEl = contentEl.createDiv({ cls: 'suggestion-note' });
@@ -383,112 +499,23 @@ class UltraSearchModal extends SuggestModal<SearchResult> {
 		el.createDiv({ cls: `ultra-search-badge ${badgeClass}`, text: badgeText });
 	}
 
-	// Custom inline text highlighter
+	// Custom inline partial text highlighter using batched DOM runs
 	renderHighlightedText(parentEl: HTMLElement, text: string, terms: string[]) {
-		const highlighted: boolean[] = new Array<boolean>(text.length).fill(false);
-		const lowerText = text.toLowerCase();
-
-		for (const term of terms) {
-			const subIdx = lowerText.indexOf(term);
-			if (subIdx !== -1) {
-				for (let i = 0; i < term.length; i++) {
-					highlighted[subIdx + i] = true;
-				}
+		const segments = getPartialHighlightSegments(text, terms);
+		for (const segment of segments) {
+			if (segment.highlighted) {
+				parentEl.createSpan({ cls: 'suggestion-highlight', text: segment.text });
 			} else {
-				// Fallback to typo-tolerant highlight
-				let bestDist = Infinity;
-				let matchStart = -1;
-				let matchEnd = -1;
-
-				let currentWordStart = -1;
-				for (let i = 0; i <= lowerText.length; i++) {
-					const char = i < lowerText.length ? (lowerText[i] || ' ') : ' ';
-					const isAlphanumeric = /[a-z0-9]/.test(char);
-
-					if (isAlphanumeric) {
-						if (currentWordStart === -1) currentWordStart = i;
-					} else {
-						if (currentWordStart !== -1) {
-							const word = lowerText.substring(currentWordStart, i);
-							const dist = minPrefixLevenshteinDistance(word, term);
-							const maxTypos = getMaxTypos(term.length);
-
-							if (dist <= maxTypos && dist < bestDist) {
-								bestDist = dist;
-								matchStart = currentWordStart;
-								matchEnd = Math.min(i, currentWordStart + term.length + dist);
-							}
-							currentWordStart = -1;
-						}
-					}
-				}
-
-				if (matchStart !== -1 && matchEnd !== -1) {
-					for (let i = matchStart; i < matchEnd; i++) {
-						highlighted[i] = true;
-					}
-				}
-			}
-		}
-
-		let currentSpan: HTMLElement | null = null;
-		let isHighlighted = false;
-
-		for (let i = 0; i < text.length; i++) {
-			const char = text[i]!;
-			const needHighlight = highlighted[i]!;
-
-			if (needHighlight !== isHighlighted) {
-				isHighlighted = needHighlight;
-				if (isHighlighted) {
-					currentSpan = parentEl.createSpan({ cls: 'suggestion-highlight' });
-				} else {
-					currentSpan = null;
-				}
-			}
-
-			if (currentSpan) {
-				currentSpan.textContent += char;
-			} else {
-				parentEl.appendText(char);
+				parentEl.appendText(segment.text);
 			}
 		}
 	}
 
 	// Navigate to selected file and line
 	onChooseSuggestion(suggestion: SearchResult, evt: MouseEvent | KeyboardEvent): void {
-		const leaf = this.app.workspace.getLeaf(Keymap.isModifier(evt, 'Mod'));
-
-		const openAndScroll = async () => {
-			if (suggestion.file instanceof TFile) {
-				await leaf.openFile(suggestion.file, { state: { mode: 'source' } });
-
-				if (suggestion.type === 'line' && suggestion.lineNumber !== undefined) {
-					const setEditorCursor = () => {
-						const view = leaf.view;
-						if (view instanceof MarkdownView) {
-							const editor = view.editor;
-							const pos = { line: suggestion.lineNumber! - 1, ch: 0 };
-							editor.setCursor(pos);
-							editor.scrollIntoView({ from: pos, to: pos }, true);
-							editor.focus();
-							return true;
-						}
-						return false;
-					};
-
-					// Try setting cursor immediately
-					if (!setEditorCursor()) {
-						// Fallback with a short delay if editor was not yet instantiated
-						window.setTimeout(() => {
-							setEditorCursor();
-						}, 50);
-					}
-				}
-			}
-		};
-
-		void openAndScroll();
+		const openInNewLeaf = Keymap.isModifier(evt, 'Mod');
+		const lineNumber = suggestion.type === 'line' ? suggestion.lineNumber : undefined;
+		void openFileAtLine(this.app, suggestion.file, lineNumber, openInNewLeaf);
 	}
 }
 
@@ -524,7 +551,7 @@ class FolderSuggest extends AbstractInputSuggest<string> {
 		el.setText(value);
 	}
 
-	selectSuggestion(value: string, evt: MouseEvent | KeyboardEvent): void {
+	selectSuggestion(value: string, _evt: MouseEvent | KeyboardEvent): void {
 		const currentVal = this.inputEl.value;
 		const cursor = this.inputEl.selectionStart ?? currentVal.length;
 
@@ -617,8 +644,8 @@ class UltraSearchSettingTab extends PluginSettingTab {
 					.onChange((value) => {
 						this.plugin.settings.excludeFolders = value;
 						void this.plugin.saveSettings();
-						// Rebuild index in the background to apply exclusions
-						void this.plugin.buildIndex();
+						// Debounced index rebuild to avoid concurrent rebuild storms while typing
+						this.plugin.scheduleRebuildIndex();
 					});
 				new FolderSuggest(this.app, text.inputEl);
 			});

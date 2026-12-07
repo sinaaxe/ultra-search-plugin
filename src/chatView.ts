@@ -1,6 +1,7 @@
-import { ItemView, WorkspaceLeaf, Component, MarkdownRenderer, Notice, TFile, MarkdownView } from 'obsidian';
+import { ItemView, WorkspaceLeaf, Component, MarkdownRenderer, Notice, TFile, Keymap } from 'obsidian';
 import type UltraSearchPlugin from './main';
 import { performGeminiChat } from './gemini';
+import { openFileAtLine } from './navigation';
 import type { ChatReference } from './types';
 
 export const CHAT_VIEW_TYPE = 'ultra-search-chat-view';
@@ -27,6 +28,8 @@ export class UltraSearchChatView extends ItemView {
 	modelDropdownEl!: HTMLSelectElement;
 	clearBtnEl!: HTMLButtonElement;
 	renderComponents: Component[] = [];
+	private welcomeEl: HTMLElement | null = null;
+	private activeRequestId = 0;
 
 	constructor(leaf: WorkspaceLeaf, plugin: UltraSearchPlugin) {
 		super(leaf);
@@ -61,13 +64,13 @@ export class UltraSearchChatView extends ItemView {
 		this.contextDropdownEl.createEl('option', { value: 'folder', text: 'Current Folder' });
 		this.contextDropdownEl.createEl('option', { value: 'vault', text: 'Entire Vault' });
 
-		// Include references
-		const includeRefsWrapper = toolbarEl.createDiv({ cls: 'chat-control-item chat-checkbox-wrapper' });
+		// Include references (use <label> so clicking the text toggles the checkbox)
+		const includeRefsWrapper = toolbarEl.createEl('label', { cls: 'chat-control-item chat-checkbox-wrapper' });
 		this.includeRefsCheckbox = includeRefsWrapper.createEl('input', { type: 'checkbox' });
 		includeRefsWrapper.createSpan({ text: 'Include Linked Pages', cls: 'chat-label' });
 
 		// Google Search support
-		const googleSearchWrapper = toolbarEl.createDiv({ cls: 'chat-control-item chat-checkbox-wrapper' });
+		const googleSearchWrapper = toolbarEl.createEl('label', { cls: 'chat-control-item chat-checkbox-wrapper' });
 		this.googleSearchCheckbox = googleSearchWrapper.createEl('input', { type: 'checkbox' });
 		googleSearchWrapper.createSpan({ text: 'Internet Search*', cls: 'chat-label' });
 
@@ -112,6 +115,8 @@ export class UltraSearchChatView extends ItemView {
 	}
 
 	async onClose() {
+		this.activeRequestId++;
+		this.isGenerating = false;
 		this.clearRenderComponents();
 	}
 
@@ -121,6 +126,11 @@ export class UltraSearchChatView extends ItemView {
 	}
 
 	clearChat() {
+		this.activeRequestId++;
+		this.isGenerating = false;
+		if (this.sendBtnEl) {
+			this.sendBtnEl.disabled = false;
+		}
 		this.history = [];
 		this.clearRenderComponents();
 		this.chatHistoryEl.empty();
@@ -128,10 +138,10 @@ export class UltraSearchChatView extends ItemView {
 	}
 
 	renderInitialMessage() {
-		const welcomeEl = this.chatHistoryEl.createDiv({ cls: 'chat-welcome-message' });
-		welcomeEl.createEl('h3', { text: 'Ask Gemini Chat' });
-		welcomeEl.createEl('p', { text: 'Ask questions using your vault, current folder, or current file as context.' });
-		welcomeEl.createEl('p', { text: 'Choose context mode and model above.' });
+		this.welcomeEl = this.chatHistoryEl.createDiv({ cls: 'chat-welcome-message' });
+		this.welcomeEl.createEl('h3', { text: 'Ask Gemini Chat' });
+		this.welcomeEl.createEl('p', { text: 'Ask questions using your vault, current folder, or current file as context.' });
+		this.welcomeEl.createEl('p', { text: 'Choose context mode and model above.' });
 	}
 
 	async sendMessage() {
@@ -139,46 +149,50 @@ export class UltraSearchChatView extends ItemView {
 		const query = this.inputEl.value.trim();
 		if (!query) return;
 
-		this.inputEl.value = '';
-		this.isGenerating = true;
-		this.sendBtnEl.disabled = true;
+		// Remove welcome banner once chatting starts
+		if (this.welcomeEl) {
+			this.welcomeEl.remove();
+			this.welcomeEl = null;
+		}
 
-		// Add User message
-		this.addMessageToUI('user', query, query);
-
-		// Get API Key
+		// Get API Key before mutating input/history
 		const secretId = this.plugin.settings.geminiSecretId;
 		const rawApiKey = secretId ? this.plugin.app.secretStorage.getSecret(secretId) : null;
 		const apiKey = rawApiKey ? rawApiKey : null;
 
 		if (!apiKey) {
 			new Notice('Please select and set a valid Gemini API Key secret in the plugin settings.');
-			this.addMessageToUI('model', 'Error: Gemini API Key secret is not configured in settings.', 'Error: Gemini API Key secret is not configured in settings.');
-			this.isGenerating = false;
-			this.sendBtnEl.disabled = false;
+			this.renderMessageToUI('model', 'Error: Gemini API Key secret is not configured in settings.');
 			return;
 		}
 
-		// Create placeholder response message in UI
-		const placeholderMessageEl = this.addMessageToUI('model', 'Gathering context and thinking...', 'Gathering context and thinking...');
-		placeholderMessageEl.addClass('chat-thinking');
+		this.inputEl.value = '';
+		this.isGenerating = true;
+		this.sendBtnEl.disabled = true;
+
+		// Render user bubble immediately (do not push to this.history until the turn succeeds)
+		this.renderMessageToUI('user', query);
+
+		// Snapshot prior completed turns before the current user query
+		const priorContents = this.history.map(msg => ({
+			role: msg.role,
+			parts: [{ text: msg.text }]
+		}));
+
+		// Render lightweight placeholder bubble (not added to history or renderComponents)
+		const placeholderMessageEl = this.renderPlaceholderBubble('Gathering context and thinking...');
+
+		const requestId = ++this.activeRequestId;
 
 		try {
 			const contextMode = this.contextDropdownEl.value as 'file' | 'folder' | 'vault';
 			const includeReferences = this.includeRefsCheckbox.checked;
 			const enableGoogleSearch = this.googleSearchCheckbox.checked;
 
-			// Format chat history to correct format for the REST API
-			const contents = this.history.slice(0, -1).map(msg => ({
-				role: msg.role,
-				parts: [{ text: msg.text }]
-			}));
-
-			// Now call performGeminiChat
 			const { answer, references } = await performGeminiChat(
 				this.app,
 				this.plugin,
-				contents,
+				priorContents,
 				query,
 				contextMode,
 				includeReferences,
@@ -187,7 +201,11 @@ export class UltraSearchChatView extends ItemView {
 				enableGoogleSearch
 			);
 
-			// Remove placeholder and add the real message
+			// Discard stale response if user cleared chat or closed the view while in flight
+			if (requestId !== this.activeRequestId) {
+				return;
+			}
+
 			placeholderMessageEl.remove();
 
 			// Construct raw JSON format to store in history so model sees exact format in subsequent turns
@@ -199,20 +217,41 @@ export class UltraSearchChatView extends ItemView {
 				}))
 			});
 
-			this.addMessageToUI('model', rawModelResponse, answer, references);
+			// Commit the completed turn pair to conversation history
+			this.history.push({ role: 'user', text: query, answer: query });
+			this.history.push({ role: 'model', text: rawModelResponse, answer, references });
 
+			this.renderMessageToUI('model', answer, references);
 		} catch (error) {
 			console.error(error);
+			if (requestId !== this.activeRequestId) {
+				return;
+			}
 			placeholderMessageEl.remove();
 			const errMsg = error instanceof Error ? error.message : String(error);
-			this.addMessageToUI('model', errMsg, `Error: ${errMsg}`);
+			// Display error in UI without polluting conversation history
+			this.renderMessageToUI('model', `Error: ${errMsg}`);
 		} finally {
-			this.isGenerating = false;
-			this.sendBtnEl.disabled = false;
+			if (requestId === this.activeRequestId) {
+				this.isGenerating = false;
+				this.sendBtnEl.disabled = false;
+			}
 		}
 	}
 
-	addMessageToUI(role: 'user' | 'model', rawText: string, displayText: string, references?: ChatReference[]): HTMLElement {
+	private renderPlaceholderBubble(text: string): HTMLElement {
+		const messageEl = this.chatHistoryEl.createDiv({
+			cls: 'chat-message chat-message-model chat-thinking'
+		});
+		const avatarEl = messageEl.createDiv({ cls: 'chat-avatar' });
+		avatarEl.setText('AI');
+		const contentContainer = messageEl.createDiv({ cls: 'chat-message-content' });
+		contentContainer.setText(text);
+		this.chatHistoryEl.scrollTop = this.chatHistoryEl.scrollHeight;
+		return messageEl;
+	}
+
+	private renderMessageToUI(role: 'user' | 'model', displayText: string, references?: ChatReference[]): HTMLElement {
 		const messageEl = this.chatHistoryEl.createDiv({
 			cls: `chat-message ${role === 'user' ? 'chat-message-user' : 'chat-message-model'}`
 		});
@@ -224,44 +263,34 @@ export class UltraSearchChatView extends ItemView {
 
 		if (role === 'user') {
 			contentContainer.setText(displayText);
-			this.history.push({ role, text: rawText, answer: displayText });
 		} else {
 			// Render markdown for bot response
 			const comp = new Component();
 			comp.load();
 			this.renderComponents.push(comp);
 
-			// Render the markdown content
 			void MarkdownRenderer.render(this.app, displayText, contentContainer, '', comp);
 
-			// If there are references, render them nicely
+			// If there are references, render them as clickable badges
 			if (references && references.length > 0) {
 				const refsContainer = contentContainer.createDiv({ cls: 'chat-references-container' });
 				refsContainer.createDiv({ text: 'Sources:', cls: 'chat-references-title' });
 				const badgesWrapper = refsContainer.createDiv({ cls: 'chat-references-badges' });
 
 				references.forEach(ref => {
-					let badgeClass = 'badge-file';
-					if (ref.type === 'line') {
-						badgeClass = 'badge-line';
-					}
-
+					const badgeClass = ref.type === 'line' ? 'badge-line' : 'badge-file';
 					const badgeEl = badgesWrapper.createDiv({
 						cls: `ultra-search-badge ${badgeClass} chat-ref-badge`,
 					});
 
-					const fileLabel = ref.lineNumber ? `${ref.title}:${ref.lineNumber}` : ref.title;
+					const fileLabel = ref.lineNumber !== undefined ? `${ref.title}:${ref.lineNumber}` : ref.title;
 					badgeEl.setText(fileLabel);
 
-					// Click to open
 					badgeEl.addEventListener('click', (e) => {
 						void this.navigateToResult(ref, e);
 					});
 				});
 			}
-
-			// Add to history
-			this.history.push({ role, text: rawText, answer: displayText, references });
 		}
 
 		// Scroll to bottom
@@ -271,31 +300,11 @@ export class UltraSearchChatView extends ItemView {
 	}
 
 	async navigateToResult(result: ChatReference, evt: MouseEvent) {
-		const leaf = this.app.workspace.getLeaf(evt.metaKey || evt.ctrlKey);
 		const abstractFile = this.app.vault.getAbstractFileByPath(result.path);
 		if (abstractFile instanceof TFile) {
-			await leaf.openFile(abstractFile, { state: { mode: 'source' } });
-
-			if (result.type === 'line' && result.lineNumber !== undefined) {
-				const setEditorCursor = () => {
-					const view = leaf.view;
-					if (view instanceof MarkdownView) {
-						const editor = view.editor;
-						const pos = { line: result.lineNumber! - 1, ch: 0 };
-						editor.setCursor(pos);
-						editor.scrollIntoView({ from: pos, to: pos }, true);
-						editor.focus();
-						return true;
-					}
-					return false;
-				};
-
-				if (!setEditorCursor()) {
-					window.setTimeout(() => {
-						setEditorCursor();
-					}, 50);
-				}
-			}
+			const openInNewLeaf = Keymap.isModifier(evt, 'Mod');
+			const lineNumber = result.type === 'line' ? result.lineNumber : undefined;
+			await openFileAtLine(this.app, abstractFile, lineNumber, openInNewLeaf);
 		}
 	}
 }
